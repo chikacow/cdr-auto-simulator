@@ -3,7 +3,9 @@ package vn.mercury.cdr;
 import javafx.application.Application;
 import javafx.application.Platform;
 import javafx.beans.property.BooleanProperty;
+import javafx.beans.property.ObjectProperty;
 import javafx.beans.property.SimpleBooleanProperty;
+import javafx.beans.property.SimpleObjectProperty;
 import javafx.beans.property.SimpleStringProperty;
 import javafx.beans.property.StringProperty;
 import javafx.collections.FXCollections;
@@ -20,6 +22,7 @@ import javafx.scene.input.KeyEvent;
 import javafx.scene.layout.*;
 import javafx.stage.FileChooser;
 import javafx.stage.Stage;
+import org.apache.poi.ss.SpreadsheetVersion;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 
@@ -27,6 +30,7 @@ import java.io.*;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.time.Instant;
@@ -35,6 +39,7 @@ import java.time.format.DateTimeFormatter;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -60,12 +65,21 @@ public final class CdrSimulatorApp extends Application {
     private final TextField databaseSchema = new TextField("aax2");
     private final TextField databaseUser = new TextField();
     private final PasswordField databasePassword = new PasswordField();
+    private final CheckBox verifyInDatabase = new CheckBox("Verify results in the database");
     private final ComboBox<SessionIdMode> sessionIdMode = new ComboBox<>(FXCollections.observableArrayList(SessionIdMode.values()));
     private final TextField sessionIdValue = new TextField();
     private final Map<CdrType, IdFields> ids = new EnumMap<>(CdrType.class);
     private final TextArea logArea = new TextArea();
     private final Label fileLabel = new Label("No file selected");
     private final Label resultLabel = new Label("0 CDR");
+    private final ObservableList<SubscriptionRow> subscriptions = FXCollections.observableArrayList();
+    private final ObservableList<CdrRow> subscriptionResults = FXCollections.observableArrayList();
+    private final CheckBox sendToSubscriptions = new CheckBox("Send to the ticked subscriptions");
+    private final Label subscriptionFileLabel = new Label("No file selected");
+    private final BooleanProperty simulationRunning = new SimpleBooleanProperty(false);
+    private volatile boolean stopRequested;
+    private final ObjectProperty<ImportedSheet> usageSource = new SimpleObjectProperty<>();
+    private final ObjectProperty<ImportedSheet> subscriptionSource = new SimpleObjectProperty<>();
     private TableView<CdrRow> table;
     private Stage stage;
 
@@ -86,15 +100,28 @@ public final class CdrSimulatorApp extends Application {
         primaryStage.show();
     }
 
+    /** Closing the window also stops sending, instead of finishing the batch in the background. */
+    @Override
+    public void stop() { stopRequested = true; }
+
     private Node buildTopBar() {
         Button importButton = new Button("Import Excel");
         importButton.setOnAction(event -> importExcel());
+        importButton.disableProperty().bind(simulationRunning);
+        Button reloadButton = new Button("Reload");
+        reloadButton.setOnAction(event -> reloadUsages());
+        reloadButton.disableProperty().bind(simulationRunning.or(usageSource.isNull()));
         Button templateButton = new Button("Create template");
         templateButton.setOnAction(event -> createTemplate());
         Button prepareButton = new Button("Prepare cURL and SQL");
         prepareButton.setOnAction(event -> prepareRows());
         Button simulateButton = new Button("Simulate selected");
         simulateButton.setOnAction(event -> simulateSelected());
+        prepareButton.disableProperty().bind(simulationRunning);
+        simulateButton.disableProperty().bind(simulationRunning);
+        Button stopButton = new Button("Stop");
+        stopButton.setOnAction(event -> stopSimulation());
+        stopButton.disableProperty().bind(simulationRunning.not());
         Button selectAllButton = new Button("Select all");
         selectAllButton.setOnAction(event -> rows.forEach(row -> row.selected.set(row.hasCurl())));
         Button unselectAllButton = new Button("Unselect all");
@@ -102,7 +129,7 @@ public final class CdrSimulatorApp extends Application {
         Button exportButton = new Button("Export Excel results");
         exportButton.setOnAction(event -> exportResults());
 
-        HBox buttons = new HBox(8, importButton, templateButton, prepareButton, simulateButton, selectAllButton, unselectAllButton, exportButton);
+        HBox buttons = new HBox(8, importButton, reloadButton, templateButton, prepareButton, simulateButton, stopButton, selectAllButton, unselectAllButton, exportButton);
         buttons.setAlignment(Pos.CENTER_LEFT);
         VBox box = new VBox(7,
                 new Label("Mercury CDR Simulator"),
@@ -139,9 +166,73 @@ public final class CdrSimulatorApp extends Application {
         configurationScroll.setFitToWidth(true);
         configurationScroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
         configurationScroll.setVbarPolicy(ScrollPane.ScrollBarPolicy.AS_NEEDED);
-        SplitPane splitPane = new SplitPane(table, configurationScroll);
+        SplitPane splitPane = new SplitPane(buildTabs(), configurationScroll);
         splitPane.setDividerPositions(0.70);
         return splitPane;
+    }
+
+    private TabPane buildTabs() {
+        Tab usagesTab = new Tab("Usages", table);
+        Tab subscriptionsTab = new Tab("Subscriptions", buildSubscriptions());
+        Tab resultsTab = new Tab("Results by subscription", buildSubscriptionResults());
+        resultsTab.disableProperty().bind(sendToSubscriptions.selectedProperty().not());
+        TabPane tabs = new TabPane(usagesTab, subscriptionsTab, resultsTab);
+        tabs.setTabClosingPolicy(TabPane.TabClosingPolicy.UNAVAILABLE);
+        return tabs;
+    }
+
+    private Node buildSubscriptions() {
+        Button importButton = new Button("Import subscriptions");
+        importButton.setOnAction(event -> importSubscriptions());
+        importButton.disableProperty().bind(simulationRunning);
+        Button reloadButton = new Button("Reload");
+        reloadButton.setOnAction(event -> reloadSubscriptions());
+        reloadButton.disableProperty().bind(simulationRunning.or(subscriptionSource.isNull()));
+        Button templateButton = new Button("Create subscription template");
+        templateButton.setOnAction(event -> createSubscriptionTemplate());
+        Button selectAllButton = new Button("Tick all");
+        selectAllButton.setOnAction(event -> subscriptions.forEach(row -> row.selected().set(true)));
+        Button unselectAllButton = new Button("Untick all");
+        unselectAllButton.setOnAction(event -> subscriptions.forEach(row -> row.selected().set(false)));
+        HBox buttons = new HBox(8, importButton, reloadButton, templateButton, selectAllButton, unselectAllButton);
+
+        TableView<SubscriptionRow> subscriptionTable = new TableView<>(subscriptions);
+        subscriptionTable.setEditable(true);
+        TableColumn<SubscriptionRow, Boolean> selectColumn = new TableColumn<>("Select");
+        selectColumn.setCellValueFactory(cell -> cell.getValue().selected());
+        selectColumn.setCellFactory(CheckBoxTableCell.forTableColumn(selectColumn));
+        selectColumn.setPrefWidth(60);
+        TableColumn<SubscriptionRow, String> customerColumn = new TableColumn<>("Customer ID");
+        customerColumn.setCellValueFactory(cell -> new SimpleStringProperty(cell.getValue().customerId()));
+        customerColumn.setPrefWidth(260);
+        TableColumn<SubscriptionRow, String> subscriptionColumn = new TableColumn<>("Subscription ID");
+        subscriptionColumn.setCellValueFactory(cell -> new SimpleStringProperty(cell.getValue().subscriptionId()));
+        subscriptionColumn.setPrefWidth(260);
+        subscriptionTable.getColumns().add(selectColumn);
+        subscriptionTable.getColumns().add(customerColumn);
+        subscriptionTable.getColumns().add(subscriptionColumn);
+        subscriptionTable.setPlaceholder(new Label("Import an Excel file with the Customer ID and Subscription ID columns."));
+
+        VBox box = new VBox(8, buttons, sendToSubscriptions, subscriptionFileLabel, subscriptionTable);
+        box.setPadding(new Insets(8));
+        VBox.setVgrow(subscriptionTable, Priority.ALWAYS);
+        return box;
+    }
+
+    private Node buildSubscriptionResults() {
+        TableView<CdrRow> resultTable = new TableView<>(subscriptionResults);
+        resultTable.getColumns().add(textColumn("Customer ID", "customerId", 140));
+        resultTable.getColumns().add(textColumn("Subscription ID", "subscriptionId", 140));
+        resultTable.getColumns().add(textColumn("Usage", "usage", 220));
+        resultTable.getColumns().add(resultColumn());
+        resultTable.getColumns().add(textColumn("Status", "status", 160));
+        resultTable.getColumns().add(textColumn("Database Check", "databaseCheck", 360));
+        resultTable.getColumns().add(textColumn("Session ID", "sessionId", 240));
+        resultTable.getColumns().add(textColumn("Request", "request", 360));
+        resultTable.getColumns().add(textColumn("Response", "response", 360));
+        resultTable.setFixedCellSize(28); // The Request column is multi-line and would stretch every row.
+        resultTable.setPlaceholder(new Label("Results appear here after you prepare or simulate with ticked subscriptions."));
+        return resultTable;
     }
 
     private Node buildClientConfiguration() {
@@ -203,7 +294,11 @@ public final class CdrSimulatorApp extends Application {
             GridPane.setHgrow(fields.subscriptionId, Priority.ALWAYS);
             row++;
         }
-        return titled("IDs by cURL type", grid);
+        TitledPane pane = titled("IDs by cURL type", grid);
+        // These IDs are not used when they come from the subscription file.
+        pane.visibleProperty().bind(sendToSubscriptions.selectedProperty().not());
+        pane.managedProperty().bind(pane.visibleProperty());
+        return pane;
     }
 
     private Node buildDatabaseConfiguration() {
@@ -241,19 +336,25 @@ public final class CdrSimulatorApp extends Application {
                 }
             });
         }
-        return pane;
+        verifyInDatabase.setSelected(true);
+        pane.disableProperty().bind(verifyInDatabase.selectedProperty().not());
+        return new VBox(6, verifyInDatabase, pane);
     }
 
     private Node buildGuide() {
         Label guide = new Label("Input format: the selected worksheet must have 'Usage' and 'Curl' as its first two headers. Optional columns are 'Note', 'Data Usage', 'Unit', 'Expected iNew', and 'Expected AAX'. "
-                + "Choose the worksheet to import after selecting the Excel file.\n\n"
+                + "Choose the worksheet to import after selecting the Excel file. "
+                + "After editing and saving that file in Excel, click Reload to read it again; your ticks are kept.\n\n"
                 + "When preparing cURLs, the tool replaces Customer ID, Subscription ID, accessKey, current UTC timestamps and the selected Session ID value. "
                 + "Leave Customer ID, Subscription ID or Access key blank to keep the value already in each cURL. "
                 + "Use tool config is selected by default for every Usage; clear it to keep all IDs and Access key from that Usage's original cURL. "
                 + "Rows with a Usage but no cURL are marked Missing cURL and cannot be selected. "
+                + "Stop ends a running simulation: CDRs that were not sent yet are marked Not sent, and results so far are kept. "
                 + "Each Prepare or Simulate action resets the prior run's status, result, request, response, Session ID and SQL checks. "
+                + "To send to many subscriptions, import them in the Subscriptions tab and tick the ones you want: every selected Usage is sent once to each of them, and Customer ID and Subscription ID come from that file. "
                 + "Session ID can be auto-generated, entered exactly, or auto-generated with a user prefix. "
-                + "Simulation requires a configured read-only PostgreSQL connection. A successful result requires responseDetail OK, one iNew raw row, exactly two d_cdr rows (the test client and 1130), matching charged_quantity, and matching client 1130 amount. "
+                + "Verify results in the database is optional. When it is off, no database settings are needed and a CDR with responseDetail OK is marked Sent, not Success. "
+                + "When it is on, simulation requires a configured read-only PostgreSQL connection and a successful result requires responseDetail OK, one iNew raw row, exactly two d_cdr rows (the test client and 1130), matching charged_quantity, and matching client 1130 amount. "
                 + "Expected iNew maps to c_cdr_inew_raw.charged_quantity; Expected AAX maps to d_cdrs.amount for client 1130. Leave Client ID blank to accept one non-1130 client and client 1130.");
         guide.setWrapText(true);
         return titled("Instructions", guide);
@@ -307,6 +408,8 @@ public final class CdrSimulatorApp extends Application {
     private TableColumn<CdrRow, String> textColumn(String title, String property, int width) {
         TableColumn<CdrRow, String> column = new TableColumn<>(title);
         column.setCellValueFactory(cell -> switch (property) {
+            case "customerId" -> cell.getValue().customerId;
+            case "subscriptionId" -> cell.getValue().subscriptionId;
             case "usage" -> cell.getValue().usageProperty();
             case "note" -> cell.getValue().noteProperty();
             case "dataUsage" -> cell.getValue().dataUsageProperty();
@@ -338,6 +441,8 @@ public final class CdrSimulatorApp extends Application {
                     setText(item);
                     setStyle(switch (item) {
                         case "Success" -> "-fx-background-color: #C6EFCE; -fx-text-fill: #006100; -fx-font-weight: bold;";
+                        case "Sent" -> "-fx-background-color: #DDEBF7; -fx-text-fill: #1F4E78; -fx-font-weight: bold;";
+                        case "Unknown" -> "-fx-background-color: #FFEB9C; -fx-text-fill: #7F6000; -fx-font-weight: bold;";
                         case "Failed" -> "-fx-background-color: #FFC7CE; -fx-text-fill: #9C0006; -fx-font-weight: bold;";
                         default -> "";
                     });
@@ -357,14 +462,56 @@ public final class CdrSimulatorApp extends Application {
             String selectedSheet = chooseSheet(sheetNames);
             if (selectedSheet == null) return;
 
-            List<CdrRow> imported = readRows(file.toPath(), selectedSheet);
-            rows.setAll(imported);
-            fileLabel.setText(file.getName() + " / " + selectedSheet);
-            resultLabel.setText(imported.size() + " CDRs imported");
-            log("Imported " + imported.size() + " CDRs from " + file.getName() + " / " + selectedSheet);
+            ImportedSheet source = new ImportedSheet(file.toPath(), selectedSheet);
+            rows.setAll(readRows(source.file(), source.sheet()));
+            usageSource.set(source);
+            fileLabel.setText(source.toString());
+            resultLabel.setText(rows.size() + " CDRs imported");
+            log("Imported " + rows.size() + " CDRs from " + source);
         } catch (Exception exception) {
             showError("Unable to import Excel", exception.getMessage());
         }
+    }
+
+    /** Reads the imported file again. The current rows stay in place when the file cannot be read. */
+    private void reloadUsages() {
+        ImportedSheet source = usageSource.get();
+        try {
+            List<CdrRow> reloaded = readRows(source.file(), source.sheet());
+            keepUsageChoices(reloaded);
+            rows.setAll(reloaded);
+            resultLabel.setText(rows.size() + " CDRs reloaded");
+            log("Reloaded " + rows.size() + " CDRs from " + source);
+        } catch (Exception exception) {
+            showReloadError(source, exception);
+        }
+    }
+
+    /** Keeps the ticks of Usages that are still in the file, matching unchanged rows before edited ones. */
+    private void keepUsageChoices(List<CdrRow> reloaded) {
+        List<CdrRow> previous = new ArrayList<>(rows);
+        List<CdrRow> edited = new ArrayList<>();
+        for (CdrRow row : reloaded) {
+            if (!keepChoices(row, previous, old -> old.usage.get().equals(row.usage.get())
+                    && old.note.get().equals(row.note.get()) && old.originalCurl.equals(row.originalCurl))) edited.add(row);
+        }
+        for (CdrRow row : edited) keepChoices(row, previous, old -> old.usage.get().equals(row.usage.get()));
+    }
+
+    private boolean keepChoices(CdrRow row, List<CdrRow> previous, Predicate<CdrRow> matches) {
+        CdrRow match = previous.stream().filter(matches).findFirst().orElse(null);
+        if (match == null) return false;
+        previous.remove(match);
+        if (match.hasCurl() && row.hasCurl()) {
+            row.selected.set(match.selected.get());
+            row.useToolConfig.set(match.useToolConfig.get());
+        }
+        return true;
+    }
+
+    private void showReloadError(ImportedSheet source, Exception exception) {
+        String detail = exception instanceof NoSuchFileException ? "The file no longer exists: " + source.file() : exception.getMessage();
+        showError("Unable to reload " + source, detail + "\n\nThe data already in the tool was not changed.");
     }
 
     private List<String> readSheetNames(Path source) throws IOException {
@@ -480,10 +627,89 @@ public final class CdrSimulatorApp extends Application {
         }
     }
 
+    private void importSubscriptions() {
+        File file = xlsxChooser("Select subscription Excel file").showOpenDialog(stage);
+        if (file == null) return;
+        try {
+            List<String> sheetNames = readSheetNames(file.toPath());
+            String selectedSheet = sheetNames.size() == 1 ? sheetNames.get(0) : chooseSheet(sheetNames);
+            if (selectedSheet == null) return;
+            loadSubscriptions(new ImportedSheet(file.toPath(), selectedSheet), Set.of());
+            sendToSubscriptions.setSelected(true);
+        } catch (Exception exception) {
+            showError("Unable to import subscriptions", exception.getMessage());
+        }
+    }
+
+    /** Reads the imported file again. The current rows stay in place when the file cannot be read. */
+    private void reloadSubscriptions() {
+        Set<SubscriptionFile.Subscription> ticked = new HashSet<>();
+        for (SubscriptionRow row : subscriptions) {
+            if (row.selected().get()) ticked.add(new SubscriptionFile.Subscription(row.customerId(), row.subscriptionId()));
+        }
+        try {
+            loadSubscriptions(subscriptionSource.get(), ticked);
+        } catch (Exception exception) {
+            showReloadError(subscriptionSource.get(), exception);
+        }
+    }
+
+    private void loadSubscriptions(ImportedSheet source, Set<SubscriptionFile.Subscription> ticked) throws IOException {
+        SubscriptionFile.Content content = SubscriptionFile.read(source.file(), source.sheet());
+        subscriptions.setAll(content.subscriptions().stream()
+                .map(item -> new SubscriptionRow(new SimpleBooleanProperty(ticked.contains(item)), item.customerId(), item.subscriptionId()))
+                .toList());
+        subscriptionSource.set(source);
+        String summary = subscriptions.size() + " subscriptions"
+                + (content.duplicates() == 0 ? "" : ", " + content.duplicates() + " duplicate rows skipped");
+        subscriptionFileLabel.setText("File: " + source + " (" + summary + ")");
+        log("Loaded " + summary + " from " + source);
+    }
+
+    private void createSubscriptionTemplate() {
+        FileChooser chooser = xlsxChooser("Save subscription template");
+        chooser.setInitialFileName("subscription-template.xlsx");
+        File file = chooser.showSaveDialog(stage);
+        if (file == null) return;
+        try {
+            SubscriptionFile.writeTemplate(file.toPath());
+            log("Created subscription template: " + file.getName());
+        } catch (Exception exception) {
+            showError("Unable to create subscription template", exception.getMessage());
+        }
+    }
+
+    /** Creates one prepared CDR for every selected Usage and ticked subscription, each with its own Session ID. */
+    private List<CdrRow> prepareForSubscriptions() {
+        if (sessionIdMode.getValue() == SessionIdMode.EXACT) {
+            throw new IllegalArgumentException("Each subscription needs its own Session ID. Choose Auto generate or Auto generate with prefix.");
+        }
+        List<CdrRow> usages = rows.stream().filter(row -> row.hasCurl() && row.selected.get()).toList();
+        if (usages.isEmpty()) throw new IllegalArgumentException("Select at least one CDR in the Usages tab.");
+        List<SubscriptionRow> targets = subscriptions.stream().filter(row -> row.selected().get()).toList();
+        if (targets.isEmpty()) throw new IllegalArgumentException("Tick at least one subscription in the Subscriptions tab.");
+        List<CdrRow> prepared = new ArrayList<>();
+        for (SubscriptionRow target : targets) {
+            for (CdrRow usage : usages) {
+                CdrRow row = usage.forSubscription(target);
+                prepare(row);
+                prepared.add(row);
+            }
+        }
+        subscriptionResults.setAll(prepared);
+        return prepared;
+    }
+
     private void prepareRows() {
         try {
             assertCommonConfiguration();
             resetRunState();
+            if (sendToSubscriptions.isSelected()) {
+                int count = prepareForSubscriptions().size();
+                resultLabel.setText(count + " CDRs ready");
+                log("Prepared " + count + " cURLs for the ticked subscriptions. See the Results by subscription tab.");
+                return;
+            }
             int prepared = 0;
             for (CdrRow row : rows.stream().filter(CdrRow::hasCurl).toList()) {
                 prepare(row);
@@ -550,6 +776,10 @@ public final class CdrSimulatorApp extends Application {
         String subscriptionId = row.useToolConfig.get()
                 ? configuredOrDefault(groupIds.subscriptionId.getText(), defaults.subscriptionId)
                 : defaults.subscriptionId;
+        if (!row.subscriptionId.get().isEmpty()) {
+            customerId = row.customerId.get();
+            subscriptionId = row.subscriptionId.get();
+        }
         String configuredAccessKey = row.useToolConfig.get()
                 ? configuredOrDefault(accessKey.getText(), defaults.accessKey)
                 : defaults.accessKey;
@@ -619,18 +849,30 @@ public final class CdrSimulatorApp extends Application {
             assertCommonConfiguration();
             List<CdrRow> selected = rows.stream().filter(row -> row.hasCurl() && row.selected.get()).toList();
             if (selected.isEmpty()) throw new IllegalArgumentException("Select at least one CDR to simulate.");
-            DatabaseVerifier.Config databaseConfig = databaseConfig();
+            // Null when database verification is turned off.
+            DatabaseVerifier.Config databaseConfig = verifyInDatabase.isSelected() ? databaseConfig() : null;
             String verificationClient = clientId.getText().trim();
-            validateVerificationClient(verificationClient);
-            selected.forEach(this::assertExpectedValues);
+            if (databaseConfig != null) {
+                validateVerificationClient(verificationClient);
+                selected.forEach(this::assertExpectedValues);
+            }
             resetRunState();
-            for (CdrRow row : selected) prepare(row);
+            final List<CdrRow> toSend;
+            String scope = "";
+            if (sendToSubscriptions.isSelected()) {
+                toSend = prepareForSubscriptions();
+                scope = " (" + selected.size() + " usages x " + toSend.size() / selected.size() + " subscriptions)";
+            } else {
+                selected.forEach(this::prepare);
+                toSend = selected;
+            }
             Alert confirmation = new Alert(Alert.AlertType.CONFIRMATION,
-                    "The tool will send " + selected.size() + " cURLs to the environment in the file. Continue?",
+                    "The tool will send " + toSend.size() + " cURLs" + scope + " to the environment in the file."
+                            + (databaseConfig == null ? " Results will not be verified in the database." : "") + " Continue?",
                     ButtonType.CANCEL, ButtonType.OK);
             confirmation.setHeaderText("Confirm CDR simulation");
             if (confirmation.showAndWait().orElse(ButtonType.CANCEL) != ButtonType.OK) return;
-            runSimulation(selected, databaseConfig, verificationClient);
+            runSimulation(toSend, databaseConfig, verificationClient);
         } catch (IllegalArgumentException exception) {
             showError("Unable to simulate", exception.getMessage());
         }
@@ -679,11 +921,41 @@ public final class CdrSimulatorApp extends Application {
         }
     }
 
+    private void stopSimulation() {
+        if (stopRequested) return;
+        stopRequested = true;
+        resultLabel.setText("Stopping");
+        log("Stop requested. No more CDRs will be sent.");
+    }
+
+    /** Waits up to 45 seconds for the response, or up to 5 more seconds once Stop is requested. */
+    private boolean waitForCurl(Process process) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45);
+        boolean shortened = false;
+        while (!process.waitFor(200, TimeUnit.MILLISECONDS)) {
+            if (stopRequested && !shortened) {
+                deadline = Math.min(deadline, System.nanoTime() + TimeUnit.SECONDS.toNanos(5));
+                shortened = true;
+            }
+            if (System.nanoTime() >= deadline) return false;
+        }
+        return true;
+    }
+
+    private String summarize(List<CdrRow> simulated) {
+        StringJoiner summary = new StringJoiner(", ");
+        for (String result : List.of("Success", "Sent", "Failed", "Unknown", "Not sent")) {
+            long count = simulated.stream().filter(row -> result.equals(row.result.get())).count();
+            if (count > 0) summary.add(count + " " + result.toLowerCase(Locale.ROOT) + ("Sent".equals(result) ? " (not verified)" : ""));
+        }
+        return summary.toString();
+    }
+
     private void runSimulation(List<CdrRow> selected, DatabaseVerifier.Config databaseConfig, String verificationClient) {
         Task<Void> task = new Task<>() {
             @Override protected Void call() {
                 try {
-                    DatabaseVerifier.testConnection(databaseConfig);
+                    if (databaseConfig != null) DatabaseVerifier.testConnection(databaseConfig);
                 } catch (Exception exception) {
                     Platform.runLater(() -> selected.forEach(row -> {
                         row.status.set("Database connection failed");
@@ -694,17 +966,28 @@ public final class CdrSimulatorApp extends Application {
                 }
                 Set<Long> claimedRawIds = new HashSet<>();
                 for (CdrRow row : selected) {
+                    if (stopRequested) {
+                        Platform.runLater(() -> { row.status.set("Stopped before sending"); row.result.set("Not sent"); });
+                        continue;
+                    }
                     Platform.runLater(() -> { row.status.set("Sending"); row.result.set("Checking"); });
                     CurlProcess curlProcess = null;
                     try {
                         curlProcess = startCurlProcess(row.preparedCurl);
                         Process process = curlProcess.process();
-                        boolean complete = process.waitFor(45, TimeUnit.SECONDS);
-                        String response = readLimited(process.getInputStream(), 4_000);
+                        boolean complete = waitForCurl(process);
+                        boolean stopped = !complete && stopRequested;
                         if (!complete) {
+                            // Do not read the output here: a hung cURL would block the rest of the batch.
+                            process.descendants().forEach(ProcessHandle::destroyForcibly);
                             process.destroyForcibly();
                             process.waitFor(2, TimeUnit.SECONDS);
-                            Platform.runLater(() -> { row.status.set("Timed out"); row.result.set("Failed"); row.response.set(response); });
+                        }
+                        String response = complete ? readLimited(process.getInputStream(), 4_000) 
+                                : stopped ? "Stopped before a response arrived. The server may still have received this CDR."
+                                : "No response within 45 seconds.";
+                        if (!complete) {
+                            Platform.runLater(() -> { row.status.set(stopped ? "Stopped while sending" : "Timed out"); row.result.set(stopped ? "Unknown" : "Failed"); row.response.set(response); });
                         } else {
                             int exit = process.exitValue();
                             boolean responseAccepted = exit == 0 && RESPONSE_DETAIL_OK.matcher(response).find();
@@ -714,14 +997,27 @@ public final class CdrSimulatorApp extends Application {
                                     row.result.set("Failed");
                                     row.response.set(response);
                                 });
+                            } else if (databaseConfig == null) {
+                                Platform.runLater(() -> {
+                                    row.status.set("Accepted, not verified");
+                                    row.result.set("Sent");
+                                    row.response.set(response);
+                                    row.databaseCheck.set("Not checked: database verification is off.");
+                                });
                             } else {
                                 Platform.runLater(() -> {
                                     row.status.set("Verifying database");
                                     row.response.set(response);
                                 });
                                 DatabaseVerifier.Verification verification = waitForDatabaseVerification(databaseConfig, row, verificationClient, claimedRawIds);
+                                boolean checkStopped = !verification.passed() && stopRequested;
                                 Platform.runLater(() -> {
                                     row.databaseCheck.set(verification.summary());
+                                    if (checkStopped) {
+                                        row.status.set("Accepted, verification stopped");
+                                        row.result.set("Sent");
+                                        return;
+                                    }
                                     row.status.set(verification.passed() ? "Verified" : "Database verification failed");
                                     row.result.set(verification.passed() ? "Success" : "Failed");
                                 });
@@ -741,8 +1037,18 @@ public final class CdrSimulatorApp extends Application {
                 return null;
             }
         };
-        task.setOnSucceeded(event -> log("Simulation completed for " + selected.size() + " CDRs. Export Excel to get the check SQL."));
-        task.setOnFailed(event -> showError("Simulation error", task.getException().getMessage()));
+        task.setOnSucceeded(event -> {
+            simulationRunning.set(false);
+            resultLabel.setText((stopRequested ? "Stopped: " : "") + summarize(selected));
+            log("Simulation " + (stopRequested ? "stopped" : "completed") + " for " + selected.size() + " CDRs: " + summarize(selected) + ". Export Excel to get the check SQL.");
+        });
+        task.setOnFailed(event -> {
+            simulationRunning.set(false);
+            showError("Simulation error", task.getException().getMessage());
+        });
+        stopRequested = false;
+        simulationRunning.set(true);
+        resultLabel.setText("Simulating " + selected.size() + " CDRs");
         new Thread(task, "cdr-simulation").start();
     }
 
@@ -757,6 +1063,7 @@ public final class CdrSimulatorApp extends Application {
                 claimedRawIds.add(latest.rawId());
                 return latest;
             }
+            if (stopRequested) return latest;
             if (attempt < 30) Thread.sleep(1_000);
         }
         return latest;
@@ -865,14 +1172,34 @@ public final class CdrSimulatorApp extends Application {
     }
 
     private void exportResults() {
-        if (rows.isEmpty()) { showError("No data", "Import Excel before exporting."); return; }
+        boolean bySubscription = sendToSubscriptions.isSelected();
+        List<CdrRow> exported = bySubscription ? subscriptionResults : rows;
+        if (exported.isEmpty()) {
+            showError("No data", bySubscription ? "Prepare or simulate the ticked subscriptions before exporting." : "Import Excel before exporting.");
+            return;
+        }
         FileChooser chooser = xlsxChooser("Export Excel results");
         chooser.setInitialFileName("cdr-simulation-result.xlsx");
         File file = chooser.showSaveDialog(stage);
         if (file == null) return;
+        try {
+            writeResults(file.toPath(), exported, bySubscription);
+            log("Exported results: " + file.getName());
+        } catch (Exception exception) {
+            showError("Unable to export Excel", exception.getMessage());
+        }
+    }
+
+    private void writeResults(Path target, List<CdrRow> exported, boolean bySubscription) throws IOException {
         try (Workbook workbook = new XSSFWorkbook()) {
             Sheet sheet = workbook.createSheet("CDR Results");
             String[] headers = {"Usage", "Data Usage", "Unit", "Expected iNew", "Expected AAX", "Database Check", "SQL Check", "Request", "Note", "Configuration Source", "Type", "Session ID", "Status", "Result", "Response"};
+            int resultColumns = headers.length;
+            if (bySubscription) {
+                headers = Arrays.copyOf(headers, resultColumns + 2);
+                headers[resultColumns] = "Customer ID";
+                headers[resultColumns + 1] = "Subscription ID";
+            }
             Row header = sheet.createRow(0);
             CellStyle style = workbook.createCellStyle();
             Font font = workbook.createFont(); font.setBold(true); style.setFont(font);
@@ -880,26 +1207,30 @@ public final class CdrSimulatorApp extends Application {
             CellStyle failureStyle = resultStyle(workbook, IndexedColors.ROSE, IndexedColors.DARK_RED);
             for (int i = 0; i < headers.length; i++) { org.apache.poi.ss.usermodel.Cell cell = header.createCell(i); cell.setCellValue(headers[i]); cell.setCellStyle(style); }
             int index = 1;
-            for (CdrRow row : rows) {
-                Row target = sheet.createRow(index++);
-                target.createCell(0).setCellValue(row.usage.get());
-                target.createCell(1).setCellValue(row.dataUsage.get());
-                target.createCell(2).setCellValue(row.unit.get());
-                target.createCell(3).setCellValue(row.expectedInew.get());
-                target.createCell(4).setCellValue(row.expectedAax.get());
-                target.createCell(5).setCellValue(row.databaseCheck.get());
-                target.createCell(6).setCellValue(row.sqlCheck);
-                target.createCell(7).setCellValue(row.request.get());
-                target.createCell(8).setCellValue(row.note.get());
-                target.createCell(9).setCellValue(row.useToolConfig.get() ? "Tool configuration" : "Original cURL");
-                target.createCell(10).setCellValue(row.type.get());
-                target.createCell(11).setCellValue(row.sessionId.get());
-                target.createCell(12).setCellValue(row.status.get());
-                org.apache.poi.ss.usermodel.Cell resultCell = target.createCell(13);
+            for (CdrRow row : exported) {
+                Row line = sheet.createRow(index++);
+                line.createCell(0).setCellValue(row.usage.get());
+                line.createCell(1).setCellValue(row.dataUsage.get());
+                line.createCell(2).setCellValue(row.unit.get());
+                line.createCell(3).setCellValue(row.expectedInew.get());
+                line.createCell(4).setCellValue(row.expectedAax.get());
+                line.createCell(5).setCellValue(row.databaseCheck.get());
+                line.createCell(6).setCellValue(row.sqlCheck);
+                line.createCell(7).setCellValue(row.request.get());
+                line.createCell(8).setCellValue(row.note.get());
+                line.createCell(9).setCellValue(bySubscription ? "Subscription file" : row.useToolConfig.get() ? "Tool configuration" : "Original cURL");
+                line.createCell(10).setCellValue(row.type.get());
+                line.createCell(11).setCellValue(row.sessionId.get());
+                line.createCell(12).setCellValue(row.status.get());
+                org.apache.poi.ss.usermodel.Cell resultCell = line.createCell(13);
                 resultCell.setCellValue(row.result.get());
                 if ("Success".equals(row.result.get())) resultCell.setCellStyle(successStyle);
                 if ("Failed".equals(row.result.get())) resultCell.setCellStyle(failureStyle);
-                target.createCell(14).setCellValue(row.response.get());
+                line.createCell(14).setCellValue(row.response.get());
+                if (bySubscription) {
+                    line.createCell(resultColumns).setCellValue(row.customerId.get());
+                    line.createCell(resultColumns + 1).setCellValue(row.subscriptionId.get());
+                }
             }
             sheet.createFreezePane(0, 1);
             sheet.setColumnWidth(0, 40 * 256);
@@ -917,17 +1248,14 @@ public final class CdrSimulatorApp extends Application {
             sheet.setColumnWidth(12, 28 * 256);
             sheet.setColumnWidth(13, 16 * 256);
             sheet.setColumnWidth(14, 65 * 256);
-            writeBatchCheckSheet(workbook, style);
-            try (OutputStream output = Files.newOutputStream(file.toPath())) { workbook.write(output); }
-            log("Exported results: " + file.getName());
-        } catch (Exception exception) {
-            showError("Unable to export Excel", exception.getMessage());
+            writeBatchCheckSheet(workbook, style, exported);
+            try (OutputStream output = Files.newOutputStream(target)) { workbook.write(output); }
         }
     }
 
-    private void writeBatchCheckSheet(Workbook workbook, CellStyle headerStyle) {
-        List<CdrRow> preparedRows = rows.stream()
-                .filter(row -> !row.sessionId.get().isBlank())
+    private void writeBatchCheckSheet(Workbook workbook, CellStyle headerStyle, List<CdrRow> exported) {
+        List<CdrRow> preparedRows = exported.stream()
+                .filter(row -> !row.sessionId.get().isBlank() && !"Not sent".equals(row.result.get()))
                 .toList();
         Sheet batchSheet = workbook.createSheet("Batch Check");
         Row header = batchSheet.createRow(0);
@@ -935,15 +1263,28 @@ public final class CdrSimulatorApp extends Application {
         headerCell.setCellValue("Batch SQL Check");
         headerCell.setCellStyle(headerStyle);
 
-        Row queryRow = batchSheet.createRow(1);
-        queryRow.createCell(0).setCellValue(batchSqlFor(preparedRows, clientId.getText().trim()));
-        queryRow.setHeightInPoints(720);
         CellStyle queryStyle = workbook.createCellStyle();
         queryStyle.setWrapText(true);
         queryStyle.setVerticalAlignment(VerticalAlignment.TOP);
-        queryRow.getCell(0).setCellStyle(queryStyle);
+        int index = 1;
+        for (String query : batchQueries(preparedRows, clientId.getText().trim())) {
+            Row queryRow = batchSheet.createRow(index++);
+            queryRow.createCell(0).setCellValue(query);
+            queryRow.setHeightInPoints(409); // Excel's maximum row height
+            queryRow.getCell(0).setCellStyle(queryStyle);
+        }
         batchSheet.setColumnWidth(0, 150 * 256);
         batchSheet.createFreezePane(0, 1);
+    }
+
+    /** Splits the batch check into several complete queries when one would not fit in an Excel cell. */
+    private List<String> batchQueries(List<CdrRow> preparedRows, String configuredClient) {
+        String query = batchSqlFor(preparedRows, configuredClient);
+        if (preparedRows.size() < 2 || query.length() <= SpreadsheetVersion.EXCEL2007.getMaxTextLength()) return List.of(query);
+        int middle = preparedRows.size() / 2;
+        List<String> queries = new ArrayList<>(batchQueries(preparedRows.subList(0, middle), configuredClient));
+        queries.addAll(batchQueries(preparedRows.subList(middle, preparedRows.size()), configuredClient));
+        return queries;
     }
 
     private String sqlFor(String usage, String session, String configuredClient) {
@@ -1077,7 +1418,17 @@ public final class CdrSimulatorApp extends Application {
 
     private record CurlDefaults(String customerId, String subscriptionId, String accessKey) { }
 
+    private record ImportedSheet(Path file, String sheet) {
+        @Override
+        public String toString() { return file.getFileName() + " / " + sheet; }
+    }
+
+    private record SubscriptionRow(BooleanProperty selected, String customerId, String subscriptionId) { }
+
     private static final class CdrRow {
+        /** Set only on the copies sent to imported subscriptions. */
+        private final StringProperty customerId = new SimpleStringProperty("");
+        private final StringProperty subscriptionId = new SimpleStringProperty("");
         private final BooleanProperty selected = new SimpleBooleanProperty(true);
         private final BooleanProperty useToolConfig = new SimpleBooleanProperty(true);
         private final StringProperty usage = new SimpleStringProperty("");
@@ -1113,6 +1464,13 @@ public final class CdrSimulatorApp extends Application {
                 this.status.set("Missing cURL");
                 this.result.set("Not available");
             }
+        }
+        private CdrRow forSubscription(SubscriptionRow target) {
+            CdrRow copy = new CdrRow(usage.get(), originalCurl, note.get(), dataUsage.get(), unit.get(), expectedInew.get(), expectedAax.get());
+            copy.useToolConfig.set(useToolConfig.get());
+            copy.customerId.set(target.customerId());
+            copy.subscriptionId.set(target.subscriptionId());
+            return copy;
         }
         BooleanProperty selectedProperty() { return selected; }
         BooleanProperty useToolConfigProperty() { return useToolConfig; }

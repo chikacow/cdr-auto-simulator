@@ -1,0 +1,8 @@
+# Maven build output
+target/
+
+# macOS
+.DS_Store
+
+# SonarLint cache
+.idea/sonarlint/
